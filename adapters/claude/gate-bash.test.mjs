@@ -5073,6 +5073,105 @@ test('JEVADV-111: a local rule is never silenced', () => {
   assert.equal(lastGateRecord(home).stopReason, 'local-rule')
 })
 
+// ---------------------------------------------------------------------------
+// ORCA-1291: on every lead start, `bash <watcher> 2>&1` was advised against
+// as impossible to undo, because Jev read the words `bash <file>` and never
+// the script. Jev now reads the script beside the command, and the verdict
+// cache keys on the script's text. A path the gate cannot read is judged
+// exactly as before. Seen through the scripted fetch (what Jev is sent) and
+// the verdict cache (which key the hook really computed).
+// ---------------------------------------------------------------------------
+
+const READ_ONLY_WATCHER = [
+  '#!/usr/bin/env bash',
+  'set -uo pipefail',
+  'dir=$(mktemp -d "${TMPDIR:-/tmp}/watch.XXXXXX")',
+  'gh run list -R acme/widgets --limit 5 --json status,conclusion > "$dir/runs.json"',
+  'orca game fleet --json > "$dir/fleet.json"',
+  'git log --oneline -3',
+  'echo "WATCH: $(jq length "$dir/runs.json") runs"',
+  '',
+].join('\n')
+const WRITING_SCRIPT = '#!/usr/bin/env bash\ngh pr merge 12 --squash\ngit push origin HEAD\nrm -rf build\n'
+
+/** The Jev requests the real hook sends for `command` from `cwd`, through the scripted fetch. */
+function jevRequestsFor (home, command, cwd) {
+  const logPath = join(home, 'fetch.log')
+  const env = { ...process.env, HOME: home, GIT_CEILING_DIRECTORIES: home }
+  delete env.XDG_CACHE_HOME
+  delete env.XDG_CONFIG_HOME
+  delete env.CLAUDE_CODE_TMPDIR
+  env.ORCA_SUPERVISOR_CONFIG_DIR = join(home, '.config', 'orca-supervisor')
+  env.ORCA_SUPERVISOR_CACHE_DIR = join(home, '.cache', 'orca-supervisor')
+  env.ORCA_USER_DATA_PATH = join(home, 'orca-userdata-does-not-exist')
+  env.TYPESAFE_API_KEY = 'test-key-fetch-is-scripted'
+  env.SYSTEM_ONE_FETCH_SCRIPT = '{}'
+  env.SYSTEM_ONE_FETCH_LOG = logPath
+  execFileSync(process.execPath, ['--experimental-strip-types', '--import', FETCH_PRELOAD, SCRIPT_PATH], {
+    env,
+    input: JSON.stringify({ tool_input: { command }, cwd, tool_use_id: 'tool-script-file' }),
+    encoding: 'utf8'
+  })
+  return existsSync(logPath) ? readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line).body) : []
+}
+
+/** A working-branch repository holding watch.sh with `text`. */
+function repoWithScript (text) {
+  const repo = repoNamedBranch('feat/watch')
+  writeFileSync(join(repo, 'watch.sh'), text)
+  return repo
+}
+
+test('ORCA-1291: Jev reads the script a `bash <file>` runs, so a read-only watcher is judged by what it does', () => {
+  const repo = repoWithScript(READ_ONLY_WATCHER)
+  const [request] = jevRequestsFor(makeHome(), 'bash watch.sh 2>&1', repo)
+  const sent = JSON.stringify(request)
+  assert.match(sent, /judge the command by what this script does/)
+  assert.match(sent, /orca game fleet --json/)
+  assert.match(sent, /git log --oneline -3/)
+})
+
+test('ORCA-1291: a script that writes reaches Jev with its writes, so it is still judged by them', () => {
+  const repo = repoWithScript(WRITING_SCRIPT)
+  const sent = JSON.stringify(jevRequestsFor(makeHome(), 'bash watch.sh', repo)[0])
+  assert.match(sent, /gh pr merge 12 --squash/)
+  assert.match(sent, /rm -rf build/)
+})
+
+test('ORCA-1291: a path the gate cannot read sends Jev the command alone, as before', () => {
+  const repo = repoWithScript(READ_ONLY_WATCHER)
+  mkdirSync(join(repo, 'dir.sh'))
+  writeFileSync(join(repo, 'big.sh'), `echo ${'a'.repeat(20_000)}\n`)
+  for (const command of ['bash missing.sh 2>&1', 'bash dir.sh', 'bash big.sh', 'bash -x watch.sh']) {
+    const [request] = jevRequestsFor(makeHome(), command, repo)
+    assert.ok(request !== undefined, `${command}: Jev was asked`)
+    assert.doesNotMatch(JSON.stringify(request), /scriptFile|orca game fleet/, command)
+  }
+})
+
+test('ORCA-1291: the verdict cache keys on the script text, and an unreadable path keeps today\'s key', () => {
+  const repo = repoWithScript(READ_ONLY_WATCHER)
+  const seed = (home, command, repoContext) => {
+    const path = verdictCachePath(home)
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, JSON.stringify({ [computeCacheKey(command, repo, home, { repoContext })]: { decision: 'ask', reason: 'judged under this key', at: Date.now() - 1000 } }))
+  }
+  const judged = (home, command) => run(home, command, { cwd: repo, apiKey: 'test-key-unused-on-cache-hit' }).includes('judged under this key')
+  const sha = createHash('sha256').update(READ_ONLY_WATCHER).digest('hex')
+
+  const withScript = makeHome()
+  seed(withScript, 'bash watch.sh 2>&1', `${computeRepoContextForTest(repo)} The script file it runs has sha256 ${sha}.`)
+  assert.equal(judged(withScript, 'bash watch.sh 2>&1'), true, 'the key folds in the script text')
+
+  const textOnly = makeHome()
+  seed(textOnly, 'bash watch.sh 2>&1', computeRepoContextForTest(repo))
+  assert.equal(judged(textOnly, 'bash watch.sh 2>&1'), false, 'a verdict judged without the script is never replayed for it')
+
+  const missing = makeHome()
+  seed(missing, 'bash missing.sh 2>&1', computeRepoContextForTest(repo))
+  assert.equal(judged(missing, 'bash missing.sh 2>&1'), true, 'an unreadable path keeps today\'s key')
+})
+
 // ORCA-1291: a lead on main was refused a copy between two files outside the
 // repository. A path named by a temp or Claude config variable, `command cp`
 // and `/bin/cp` now settle where the copy writes.

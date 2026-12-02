@@ -527,6 +527,14 @@ that are their own standalone token. Only the value is replaced with a fixed
 marker — variable names, flags, hosts and paths stay exactly as written,
 because that structure is what the judgement reasons about.
 
+**A script the command runs (ORCA-1291):** when the whole command runs one
+script file with a shell (`bash .claude/hooks/watch.sh 2>&1`), the gate also
+sends that script's text, masked and with names replaced the same way, so Jev
+judges what the script does instead of the words `bash <file>`. It reads only
+a regular file of at most 16,000 bytes, never one whose name says it may hold
+a secret (`.env`, `.npmrc`, a private key), and never a file the script
+itself sources.
+
 **Precision (JEVADV-29):** a token or path segment that sits inside a
 filesystem path or a URL (a long opaque id after `/Volumes/.../claude-501/`,
 Claude's own `-Users-name-Projects-repo` session-folder naming, a

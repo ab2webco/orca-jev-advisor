@@ -98,6 +98,7 @@ import type { JevNames } from '../../src/core/jev_pseudonyms.ts'
 import { parseGitConfigRemotes } from '../../src/core/push_remote.ts'
 import { SHARED_BRANCH_NAMES, classifyClientReach } from '../../src/core/client_reach.ts'
 import { branchReachPlaces, namesProtectedBranch } from '../../src/core/branch_reach.ts'
+import { SCRIPT_FILE_MAX_BYTES, scriptFileRun } from '../../src/core/script_file_run.ts'
 import { buildIgnoredPathsSentence, gitSubprocessEnv, verifyIgnoredTargets } from '../../src/core/ignored_files.ts'
 import type { GitResult } from '../../src/core/ignored_files.ts'
 import { trivialWriteTargets } from '../../src/core/trivial_write.ts'
@@ -1531,6 +1532,33 @@ function readFirstLineOf(path: string): string | null {
   }
 }
 
+/** A script file `command` runs and its text (ORCA-1291). */
+type ScriptFile = { readonly path: string; readonly text: string }
+
+/**
+ * ORCA-1291: the script file `command` runs, for Jev to read beside it; null
+ * when it runs no single script, or the file is not a regular text file of at
+ * most SCRIPT_FILE_MAX_BYTES -- then the command is judged as before.
+ */
+function readScriptFile(command: string, cwd: string): ScriptFile | null {
+  if (PLATFORM === 'win32') return null
+  const path = scriptFileRun(command, cwd, homedir())
+  if (path === null) return null
+  let fd: number | null = null
+  try {
+    if (!statSync(path).isFile()) return null
+    fd = openSync(path, 'r')
+    const buffer = Buffer.alloc(SCRIPT_FILE_MAX_BYTES + 1)
+    const read = readSync(fd, buffer, 0, buffer.length, 0)
+    const text = buffer.subarray(0, read).toString('utf8')
+    return read > SCRIPT_FILE_MAX_BYTES || text.includes('\u0000') ? null : { path, text }
+  } catch {
+    return null
+  } finally {
+    if (fd !== null) closeSync(fd)
+  }
+}
+
 /** Whether `path` is an executable regular file (0.6.28 T7). */
 function isExecutableFile(path: string): boolean {
   try {
@@ -2040,7 +2068,7 @@ interface GateProviders {
  * team-internal command (0.6.8 T3) -- the cache key and this question must
  * judge the very same policy set.
  */
-async function askJev(providers: GateProviders, command: string, jevContext: string, jevNames: JevNames, localAllow: LocalAllow, matched: MirroredDestination | null, commandScopedPolicies: readonly Policy[], cwd: string): Promise<JevOutcome> {
+async function askJev(providers: GateProviders, command: string, jevContext: string, jevNames: JevNames, localAllow: LocalAllow, matched: MirroredDestination | null, commandScopedPolicies: readonly Policy[], cwd: string, scriptFile: ScriptFile | null): Promise<JevOutcome> {
   try {
     // T1 (odd/tasks/gate-model-spend.md): only the policies whose answer can
     // change the verdict are asked; the neutral keys follow this list, so
@@ -2067,7 +2095,9 @@ async function askJev(providers: GateProviders, command: string, jevContext: str
     const head = syncDir === null ? null : gitOutput(['rev-parse', '--abbrev-ref', 'HEAD'], syncDir)?.trim() ?? null
     const remoteNames = syncDir === null ? null : gitOutput(['remote'], syncDir)?.split('\n').map((name) => name.trim()).filter((name) => name.length > 0) ?? null
     const branchEffect = detectBranchEffect(command, head === 'HEAD' || head === '' ? null : head, remoteNames) ?? undefined
-    const fit = fitJevState((condense) => buildActionGateState(command, jevContext, destination, deployPublish?.description, jevNames, { condense, branchEffect }))
+    // ORCA-1291: Jev reads the script a `bash <file>` runs; a script too large for the state is left out, as before.
+    const stateWith = (script: ScriptFile | null) => (condense: boolean) => buildActionGateState(command, jevContext, destination, deployPublish?.description, jevNames, { condense, branchEffect, ...(script === null ? {} : { scriptFile: script }) })
+    const fit = (scriptFile === null ? null : fitJevState(stateWith(scriptFile))) ?? fitJevState(stateWith(null))
     if (fit === null) return { kind: 'oversized' }
     stateCondensed = fit.condensed
     const consequenceCeiling = matched?.autonomy?.consequenceCeiling
@@ -2762,7 +2792,10 @@ async function main(): Promise<void> {
   // keeps it literal) and the repository and branch it is pushed from.
   const repoFacts = readRepoFacts(actingCwd)
   const ignoredSentence = buildIgnoredPathsSentence(ignoredPaths)
-  const context = renderRepoContext(repoFacts, IDENTITY_NAMES) + (crossRepoSentence !== null ? ` ${crossRepoSentence}` : '') + (ignoredSentence !== null ? ` ${ignoredSentence}` : '')
+  // ORCA-1291: the script a command runs is part of what Jev judges, so an edited script is judged again.
+  const scriptFile = readScriptFile(command, cwd)
+  const scriptSentence = scriptFile === null ? null : `The script file it runs has sha256 ${createHash('sha256').update(scriptFile.text).digest('hex')}.`
+  const context = renderRepoContext(repoFacts, IDENTITY_NAMES) + (crossRepoSentence !== null ? ` ${crossRepoSentence}` : '') + (ignoredSentence !== null ? ` ${ignoredSentence}` : '') + (scriptSentence !== null ? ` ${scriptSentence}` : '')
   // G6 (odd/tasks/gate-secret-guard.md): a temp-root path reads as one.
   const jevNames = createJevPseudonyms({ tempRoots: jevTempRoots() })
   const jevCrossRepoSentence = targetLocations.length > 0 ? buildCrossRepoSentence(sessionLocation, targetLocations, jevNames) : null
@@ -2877,7 +2910,7 @@ async function main(): Promise<void> {
   }
 
   const jevStartedAt = Date.now()
-  const outcome = await askJev(providers, command, jevContext, jevNames, localAllow, matchedDestination, commandScopedPolicies, cwd)
+  const outcome = await askJev(providers, command, jevContext, jevNames, localAllow, matchedDestination, commandScopedPolicies, cwd, scriptFile)
   const jevLatencyMs = Date.now() - jevStartedAt
 
   // Secret guard: only a policy deny from Jev is stronger than the ask; no

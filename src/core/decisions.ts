@@ -877,6 +877,8 @@ export interface BuildGateStateOptions {
   readonly condense?: boolean;
   /** 0.6.24 T2 (JEVADV-103): detectBranchEffect's fact, "This command {{branchEffect}}." in the state. */
   readonly branchEffect?: string;
+  /** ORCA-1291: the script file the command runs (script_file_run.ts) and its text, read the way the command is. */
+  readonly scriptFile?: { readonly path: string; readonly text: string };
   /**
    * 0.6.22 T4 (JEVADV-97): an injected redactor, default redactSecretsForJev.
    * Only the redaction-impact probe (src/core/jev_health_redaction.ts) passes
@@ -966,6 +968,14 @@ export function buildActionGateState(command: string, context: string, destinati
   // 0.6.24 T2 (JEVADV-103): which branch the command writes (branch_effect.ts); omitted when unknown, like the signal above.
   if (options.branchEffect !== undefined) {
     state["branchEffect"] = `This command ${options.branchEffect}.`;
+  }
+  if (options.scriptFile !== undefined) {
+    const script = withDataTextAsPlaceholders(options.scriptFile.text);
+    state["scriptFile"] = {
+      note: "The proposed command runs this script file: judge the command by what this script does.",
+      path: names.redactText(redact(options.scriptFile.path).text),
+      text: names.redactText(redact(options.condense === true ? withLongWordsElided(script) : script).text),
+    };
   }
   return state;
 }
