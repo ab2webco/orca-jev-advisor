@@ -234,9 +234,47 @@ test("B1: a delete or a move of a directory holding the checkout reaches the che
   assert.ok(branchReachPlaces("chmod -R 700 /work", REPO, HOME).includes(REPO));
 });
 
-test("B1: a wrapper or a program path keeps the directory, as before", () => {
+test("B1: a wrapper or a program path outside the system directories keeps the directory, as before", () => {
   assert.ok(branchReachPlaces("sudo mkdir /tmp/x", REPO, HOME).includes(REPO));
-  assert.ok(branchReachPlaces("/usr/bin/pgrep x", REPO, HOME).includes(REPO));
+  assert.ok(branchReachPlaces("/opt/tools/pgrep x", REPO, HOME).includes(REPO));
+  assert.ok(branchReachPlaces("./cp /tmp/a /tmp/b", REPO, HOME).includes(REPO));
+  assert.ok(branchReachPlaces("/work/repo/bin/cp /tmp/a /tmp/b", REPO, HOME).includes(REPO));
+  assert.ok(branchReachPlaces("command -v cp > /tmp/where", REPO, HOME).includes(REPO));
+});
+
+// ORCA-1291: a lead on main was refused a plain copy between two files
+// outside the repository. A system program path, `command`, and a temp or
+// Claude config variable from the hook's environment now settle the place.
+const KNOWN_DIRS = { TMPDIR: "/var/folders/xy/T", CLAUDE_CONFIG_DIR: `${HOME}/Library/Application Support/orca/auth` };
+
+test("ORCA-1291: a system program path and `command` read as the program itself", () => {
+  for (const command of ["/bin/cp /tmp/a /tmp/b", "/usr/bin/cp /tmp/a /tmp/b", "command cp /tmp/a /tmp/b", "command -p cp /tmp/a /tmp/b", "/usr/bin/pgrep x"]) {
+    assert.ok(!ASKED(branchReachPlaces(command, REPO, HOME)), command);
+  }
+  assert.deepEqual(branchReachPlaces("/bin/cp /tmp/a src/b", REPO, HOME), [`${REPO}/src/b`]);
+});
+
+test("ORCA-1291: a temp or Claude config variable resolves from the hook's environment", () => {
+  assert.deepEqual(branchReachPlaces('cp "$CLAUDE_CONFIG_DIR/memory/MEMORY.md" "$TMPDIR/s/MEMORY.md"', REPO, HOME, KNOWN_DIRS), ["/var/folders/xy/T/s/MEMORY.md"]);
+  assert.deepEqual(branchReachPlaces('cp /tmp/s/MEMORY.md "${CLAUDE_CONFIG_DIR}/memory/MEMORY.md"', REPO, HOME, KNOWN_DIRS), [`${HOME}/Library/Application Support/orca/auth/memory/MEMORY.md`]);
+  assert.deepEqual(branchReachPlaces("rm -rf $TMPDIR/x", REPO, HOME, KNOWN_DIRS), ["/var/folders/xy/T/x"]);
+});
+
+test("ORCA-1291: a variable the command assigns, one the environment lacks, or any other spelling stays unknown", () => {
+  for (const command of [
+    'TMPDIR=. cp /tmp/a "$TMPDIR/b"',
+    'export TMPDIR=src && cp /tmp/a "$TMPDIR/b"',
+    'read TMPDIR; cp /tmp/a "$TMPDIR/b"',
+    'cp /tmp/a "${TMPDIR:-.}/b"',
+    'cp /tmp/a "$TMPDIRX/b"',
+    "cp /tmp/a '$TMPDIR/b'",
+    'cp /tmp/a "$TMP/b"',
+    'cp /tmp/a "$TMPDIR"b',
+  ]) {
+    assert.ok(ASKED(branchReachPlaces(command, REPO, HOME, KNOWN_DIRS)), command);
+  }
+  assert.ok(ASKED(branchReachPlaces('cp /tmp/a "$TMPDIR/b"', REPO, HOME)), "no environment given");
+  assert.ok(ASKED(branchReachPlaces('cp /tmp/a "$TMPDIR/b"', REPO, HOME, { TMPDIR: "relative/t" })), "a relative value");
 });
 
 // The independent verifier's blockers on the first B1 cut: each of these

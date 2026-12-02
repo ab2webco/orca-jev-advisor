@@ -290,10 +290,41 @@ function homeRest(raw: string): string | null {
   return null;
 }
 
+/**
+ * ORCA-1291: the temp and Claude config variables a command may name a place
+ * with. Their value comes from the hook's environment, which the Bash tool's
+ * shell inherits, as contained_effect.ts reads the temp variables.
+ */
+export const KNOWN_DIR_VARIABLES: readonly string[] = ["TMPDIR", "TMP", "TEMP", "CLAUDE_CODE_TMPDIR", "CLAUDE_CONFIG_DIR"];
+
+/** Absolute directories by variable name, only for a variable `command` never spells but as `$X` or `${X}`: `X=`, `export X`, `read X` may change it. */
+function settledDirs(command: string, env: Readonly<Record<string, string | undefined>>): ReadonlyMap<string, string> {
+  const dirs = new Map<string, string>();
+  for (const name of KNOWN_DIR_VARIABLES) {
+    const value = env[name];
+    if (value === undefined || !isAbsolute(value) || /[\\'"$`]/.test(value)) continue;
+    const spellings = [...command.matchAll(new RegExp(`(?<![A-Za-z0-9_])${name}(?![A-Za-z0-9_])`, "g"))];
+    if (spellings.every((match) => /\$\{?$/.test(command.slice(0, match.index)))) dirs.set(name, resolve(value));
+  }
+  return dirs;
+}
+
+/** A raw word with a settled variable prefix written as its directory (`"$TMPDIR/x"` reads as `"/var/t/x"`), else the word itself. */
+function withDirPrefix(raw: string, dirs: ReadonlyMap<string, string>): string {
+  for (const [name, dir] of dirs) {
+    for (const [prefix, quote] of [[`"\${${name}}`, '"'], [`"$${name}`, '"'], [`\${${name}}`, ""], [`$${name}`, ""]] as const) {
+      const rest = raw.slice(prefix.length);
+      // Unquoted, a value with a blank or a glob character splits or expands.
+      if (raw.startsWith(prefix) && rest.startsWith("/") && (quote !== "" || !/[\s*?[\]{}]/.test(dir))) return `${quote}${dir}${rest}`;
+    }
+  }
+  return raw;
+}
+
 /** A raw word as the absolute path the shell hands the program, seen from `dir`; null when the text does not settle it (an expansion, a glob, a brace). */
-function resolveWord(raw: string, dir: string, home: string): string | null {
+function resolveWord(raw: string, dir: string, home: string, dirs: ReadonlyMap<string, string>): string | null {
   const rest = homeRest(raw);
-  const body = rest ?? raw;
+  const body = rest ?? withDirPrefix(raw, dirs);
   if (hasExpansion(body)) return null;
   const text = wordText(body);
   if ((rest === null && text.length === 0) || /[*?[\]{}$`]/.test(text)) return null;
@@ -338,6 +369,17 @@ function splitRedirections(marked: string): { readonly words: readonly string[];
   return { words, targets };
 }
 
+/** ORCA-1291: a program in a system directory is that program (`/bin/cp`). */
+const SYSTEM_PROGRAM = /^\/(?:usr\/)?s?bin\/([A-Za-z0-9_.+-]+)$/;
+
+/** A segment's words with `command` or `command -p` dropped and a system program path read as its name: both run the same program. */
+function programWords(words: readonly string[]): readonly string[] {
+  const start = words[0] === "command" ? (words[1] === "-p" ? 2 : 1) : 0;
+  const [program, ...args] = words.slice(start);
+  if (program === undefined) return [];
+  return [SYSTEM_PROGRAM.exec(program)?.[1] ?? program, ...args];
+}
+
 /**
  * The places a segment of a program on the two lists writes: its redirect
  * targets and the files it names. A file the text does not settle counts
@@ -345,20 +387,20 @@ function splitRedirections(marked: string): { readonly words: readonly string[];
  * beside the files they name, as before). Null when the program is on
  * neither list, or a word cannot be read, so its directory counts.
  */
-function listedProgramPlaces(segment: string, dir: string, cwd: string, home: string): readonly (string | null)[] | null {
+function listedProgramPlaces(segment: string, dir: string, cwd: string, home: string, dirs: ReadonlyMap<string, string>): readonly (string | null)[] | null {
   const marked = markSubstitutions(segment);
   const split = splitRedirections(marked);
   if (split === null) return null;
-  const [program, ...args] = split.words;
+  const [program, ...args] = programWords(split.words);
   if (program === undefined || program !== wordText(program)) return null;
   const writesNone = WRITES_NO_FILE.has(program) ? writesNoFile(program, args) : orcaGameWritesNoFile(program, args, dir, cwd);
   const named = writesNone ? { files: [], writesDir: false, parentsCount: false } : WRITES_NO_FILE.has(program) ? null : namedWrites(program, args);
   if (named === null) return null;
   const places: (string | null)[] = named.writesDir ? [dir] : [];
   // A variable may hold an option (`cp $OPTS a b` may be `cp -t src a b`).
-  let unknown = !writesNone && !WRITES_NO_FILE.has(program) && args.some((raw) => hasExpansion(homeRest(raw) ?? raw));
+  let unknown = !writesNone && !WRITES_NO_FILE.has(program) && args.some((raw) => hasExpansion(homeRest(raw) ?? withDirPrefix(raw, dirs)));
   for (const raw of [...named.files, ...split.targets]) {
-    const path = resolveWord(raw, dir, home);
+    const path = resolveWord(raw, dir, home, dirs);
     if (path === null) {
       unknown = true;
       continue;
@@ -378,7 +420,8 @@ function listedProgramPlaces(segment: string, dir: string, cwd: string, home: st
  * writes a file (`git commit > /tmp/log`): that file says nothing about the
  * branch the commit lands on. `cd -` goes to a directory the text does not name.
  */
-export function branchReachPlaces(command: string, cwd: string, home: string): readonly (string | null)[] {
+export function branchReachPlaces(command: string, cwd: string, home: string, env: Readonly<Record<string, string | undefined>> = {}): readonly (string | null)[] {
+  const dirs = settledDirs(command, env);
   const places: (string | null)[] = [];
   const add = (place: string | null): void => {
     if (!places.includes(place)) places.push(place);
@@ -392,7 +435,7 @@ export function branchReachPlaces(command: string, cwd: string, home: string): r
       add(null);
       continue;
     }
-    const listed = git === null ? listedProgramPlaces(segment, base, resolve(cwd), home) : null;
+    const listed = git === null ? listedProgramPlaces(segment, base, resolve(cwd), home, dirs) : null;
     if (listed !== null) {
       for (const place of listed) add(place);
       continue;

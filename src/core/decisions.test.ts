@@ -719,6 +719,30 @@ test("buildActionGateState: context and destination go through redaction too -- 
   assert.deepEqual(state.destination, { kind: "client-site", description: "the <repo-1> storefront" });
 });
 
+// ORCA-1291: `bash <file>` was judged from those two words alone, so a
+// read-only watcher scored as impossible to undo. Jev now reads the script,
+// redacted and pseudonymised like the command itself.
+test("buildActionGateState: the script file a command runs reaches Jev with the command, read the way the command is", () => {
+  const names = createJevPseudonyms();
+  const context = `repository ${names.name("repo", "acme-shop")}`;
+  const script = "#!/usr/bin/env bash\nexport TOKEN=abc123456789\ngh run list -R acme-shop --limit 5\ncat > notes.md <<'EOF'\ngit push --force\nEOF\n";
+  const state = buildActionGateState("bash watch.sh 2>&1", context, undefined, undefined, names, { scriptFile: { path: "/work/acme-shop/watch.sh", text: script } });
+  assert.equal(state.proposed_command, "bash watch.sh 2>&1");
+  const scriptFile = state.scriptFile as { note: string; path: string; text: string };
+  assert.match(scriptFile.note, /judge the command by what this script does/);
+  assert.equal(scriptFile.path, "/work/<repo-1>/watch.sh");
+  assert.match(scriptFile.text, /gh run list -R <repo-1> --limit 5/);
+  assert.match(scriptFile.text, /TOKEN=\[REDACTED\]/);
+  assert.doesNotMatch(scriptFile.text, /abc123456789|push --force/, "a secret and text the script only writes to a file never reach Jev");
+});
+
+test("buildActionGateState: a condensed state also condenses the script, and no script leaves the field out", () => {
+  const blob = "a".repeat(5000);
+  const condensed = buildActionGateState("bash w.sh", "c", undefined, undefined, undefined, { condense: true, scriptFile: { path: "/w.sh", text: `echo ${blob}\n` } });
+  assert.doesNotMatch((condensed.scriptFile as { text: string }).text, /a{1000}/);
+  assert.equal("scriptFile" in buildActionGateState("bash w.sh", "c"), false);
+});
+
 test("buildActionGateState: a derived destination label (a bare repository name) never reaches Jev in clear", () => {
   const state = buildActionGateState("git status", "some context", { label: "acme-shop (acme-shop-hotfix)", kind: "project" });
   assert.deepEqual(state.destination, { kind: "project", description: "<repo-1> (<repo-2>)" });
