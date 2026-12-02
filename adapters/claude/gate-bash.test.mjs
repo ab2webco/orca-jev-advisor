@@ -5072,3 +5072,19 @@ test('JEVADV-111: a local rule is never silenced', () => {
   assert.equal(payload.hookSpecificOutput.permissionDecision, 'deny')
   assert.equal(lastGateRecord(home).stopReason, 'local-rule')
 })
+
+// ORCA-1291: a lead on main was refused a copy between two files outside the
+// repository. A path named by a temp or Claude config variable, `command cp`
+// and `/bin/cp` now settle where the copy writes.
+test('ORCA-1291: on main, a copy between a Claude config file and a temp file named by variables is not judged against never_write_to_main', () => {
+  const repo = repoNamedBranch('main')
+  const outside = realpathSync(mkdtempSync(join(tmpdir(), 'orca-jev-known-dirs-')))
+  mkdirSync(join(outside, 'auth', 'memory'), { recursive: true })
+  mkdirSync(join(outside, 'scratch'), { recursive: true })
+  const extraEnv = { CLAUDE_CONFIG_DIR: join(outside, 'auth'), TMPDIR: join(outside, 'scratch') }
+  const judged = (command) => judgedPolicySetAsked(makeHome(), command, repo, extraEnv)
+  assert.equal(judged('cp "$CLAUDE_CONFIG_DIR/memory/MEMORY.md" "$TMPDIR/MEMORY.md"'), 'without-policy')
+  assert.equal(judged('/bin/cp "$TMPDIR/MEMORY.md" "$CLAUDE_CONFIG_DIR/memory/MEMORY.md"'), 'without-policy')
+  assert.equal(judged('cp "$CLAUDE_CONFIG_DIR/memory/MEMORY.md" src/MEMORY.md'), 'with-policy')
+  assert.equal(judged('TMPDIR=src; cp "$CLAUDE_CONFIG_DIR/memory/MEMORY.md" "$TMPDIR/MEMORY.md"'), 'with-policy')
+})

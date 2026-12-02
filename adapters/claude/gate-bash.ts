@@ -2602,7 +2602,7 @@ async function main(): Promise<void> {
   // branch to protect. One under a `.git` whose root cannot be resolved (a
   // submodule checkout, odd/tasks/gate-ignored-files-not-main.md) keeps
   // the policy, like any place whose branch is unknown.
-  const reachBranches = branchReachPlaces(inspected, cwd, homedir()).flatMap((place): readonly (string | null)[] => (place === null ? [null] : resolveRepoRootForCwd(place) !== null ? [resolveBranchForCwd(place)] : hasGitEntry(place) ? [null] : []))
+  const reachBranches = branchReachPlaces(inspected, cwd, homedir(), PLATFORM === 'win32' ? {} : process.env).flatMap((place): readonly (string | null)[] => (place === null ? [null] : resolveRepoRootForCwd(place) !== null ? [resolveBranchForCwd(place)] : hasGitEntry(place) ? [null] : []))
   const commandPolicies = filterPoliciesForCommandScope(filterPoliciesForDestination(policiesMirror, matchedDestination?.id ?? null), SEED_SCOPE_BY_ID)
   const branchReach = { branches: [...reachBranches, ...pushes.map((push) => push.branch)], namesProtected, protectedBranches: SHARED_BRANCH_NAMES }
   const reachScoped = filterPoliciesForBranchReach(commandPolicies, SEED_SCOPE_BY_ID, branchReach)
